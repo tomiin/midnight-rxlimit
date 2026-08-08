@@ -1,0 +1,259 @@
+pragma language_version >= 0.23;
+
+import CompactStandardLibrary;
+
+// =============================================================================
+// RxLimit — cross-pharmacy dispensing limits without a central database
+// -----------------------------------------------------------------------------
+// Prescription monitoring programmes work by recording every controlled-substance
+// fill against a named patient in a queryable state database. That database is
+// the point of the system and also its problem: it is a standing record of who
+// takes what, held by an authority, subpoenable, breachable, and repurposable.
+//
+// This contract gets the same enforcement with no such record.
+//
+// A prescription here behaves like a single-use bearer token rather than a
+// credential. A registered prescriber MINTS one by publishing a commitment. The
+// patient HOLDS the secret that opens it. Any pharmacy can REDEEM it, exactly
+// once, anywhere, with no shared database and no connection to any other
+// pharmacy. The nullifier is the only coordination between them.
+//
+// On top of that sits a per-period quota: no more than N fills of a given drug
+// class per patient per period, enforced without the contract ever learning who
+// the patient is.
+//
+// WHAT EACH PARTY SEES
+//   prescriber  writes a commitment; learns nothing new
+//   patient     holds one secret key; never registers, never appears on-chain
+//   pharmacy    learns "valid, unspent, within quota" and nothing else
+//   the chain   sees opaque 32-byte values, a drug class, and a running count
+//
+// HONEST LIMITS (argued in full in the README)
+//   * Within one period, a patient's fills of the SAME class share a quota key,
+//     so those fills are linkable to each other. Not to the patient, and not
+//     across periods. That is the price of counting without identity.
+//   * The drug class IS public. The quota is per class, so it has to be.
+//   * A compromised patient device can be made to redeem. No contract fixes that.
+//   * The prescriber registry is the trust root. Corrupt it and everything
+//     downstream is worthless.
+//
+// Every hash below carries a domain separator. Two values derived from the same
+// secret for different purposes must never collide, or a patient's quota key
+// could be linked to their prescription nullifier.
+// =============================================================================
+
+// ---- public ledger state ----------------------------------------------------
+
+// The registry authority. Set once at deployment, never changeable.
+export sealed ledger authority: Bytes<32>;
+
+// prescriber id -> currently allowed to write prescriptions?
+export ledger prescribers: Map<Bytes<32>, Boolean>;
+
+// Commitments to every prescription ever issued. Historic, so a proof built
+// before later prescriptions were added stays valid.
+export ledger issued: HistoricMerkleTree<10, Bytes<32>>;
+
+// Nullifiers of prescriptions already dispensed. This is what stops the same
+// script being filled twice at two unrelated pharmacies.
+export ledger redeemed: Map<Bytes<32>, Boolean>;
+
+// The current dispensing period. Quotas reset when this advances.
+export ledger period: Uint<64>;
+
+// quota key -> fills recorded against it this period.
+export ledger fills: Map<Bytes<32>, Uint<64>>;
+
+// drug class -> maximum fills allowed per patient per period.
+export ledger classLimit: Map<Uint<16>, Uint<64>>;
+
+// Public counters. Aggregate only; they identify nobody.
+export ledger issuedCount: Counter;
+export ledger dispensedCount: Counter;
+
+// ---- private witnesses ------------------------------------------------------
+
+// The caller's secret key. Runs on their own device; never reaches the chain.
+witness localSecretKey(): Bytes<32>;
+
+// The serial of the prescription being dispensed. Known only to the patient
+// (their prescriber told them); it is what makes each script unique.
+witness scriptSerial(): Bytes<32>;
+
+// The Merkle path proving this prescription is in `issued`.
+witness scriptPath(leaf: Bytes<32>): MerkleTreePath<10, Bytes<32>>;
+
+// ---- domain-separated derivations -------------------------------------------
+
+// A patient's stable pseudonymous id. Exported so a prescriber's app can compute
+// the id it is about to write a prescription against, off-chain.
+export pure circuit patientId(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "rxlimit:patient:v1"), sk]);
+}
+
+// An actor id (prescriber or authority), in the ACTOR domain. Deliberately a
+// different domain to patientId, so a prescriber's id and a patient's id derived
+// from the same key are unlinkable.
+//
+// Exported and pure so a prescriber's own app can compute the id it needs to be
+// registered under, without deploying anything.
+export pure circuit actorId(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([pad(32, "rxlimit:actor:v1"), sk]);
+}
+
+// The actor id of whoever is calling right now.
+circuit callerId(): Bytes<32> {
+  return actorId(localSecretKey());
+}
+
+// The commitment published when a prescription is written. Binds the patient,
+// the serial and the drug class together, so none can be swapped later.
+export pure circuit scriptLeaf(patient: Bytes<32>, serial: Bytes<32>, drugClass: Uint<16>): Bytes<32> {
+  return persistentHash<Vector<4, Bytes<32>>>([
+    pad(32, "rxlimit:script:v1"),
+    patient,
+    serial,
+    drugClass as Bytes<32>
+  ]);
+}
+
+// Spend marker for one specific prescription. Reproducible only by the patient
+// who holds the key, and only for that serial.
+circuit scriptNullifier(sk: Bytes<32>, serial: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([pad(32, "rxlimit:spent:v1"), sk, serial]);
+}
+
+// The bucket a fill is counted against. Changes every period, which is what
+// makes a patient's history unlinkable across periods.
+circuit quotaKey(sk: Bytes<32>, drugClass: Uint<16>, p: Uint<64>): Bytes<32> {
+  return persistentHash<Vector<4, Bytes<32>>>([
+    pad(32, "rxlimit:quota:v1"),
+    sk,
+    drugClass as Bytes<32>,
+    p as Bytes<32>
+  ]);
+}
+
+// ---- read helpers -----------------------------------------------------------
+
+// True iff `id` is a currently active prescriber. Short-circuits so lookup is
+// only reached when the key exists.
+export circuit isPrescriber(id: Bytes<32>): Boolean {
+  return prescribers.member(disclose(id)) && prescribers.lookup(disclose(id));
+}
+
+// Max fills per period for a class. Zero means the class is not configured, and
+// nothing may be issued or dispensed against it.
+circuit limitFor(drugClass: Uint<16>): Uint<64> {
+  if (!classLimit.member(disclose(drugClass))) {
+    return 0;
+  }
+  return classLimit.lookup(disclose(drugClass));
+}
+
+// Fills already recorded against a quota key this period.
+circuit fillsFor(key: Bytes<32>): Uint<64> {
+  if (!fills.member(disclose(key))) {
+    return 0;
+  }
+  return fills.lookup(disclose(key));
+}
+
+// ---- access guard -----------------------------------------------------------
+
+circuit assertAuthority(): [] {
+  assert(callerId() == authority, "RxLimit: caller is not the registry authority");
+}
+
+// ---- constructor ------------------------------------------------------------
+
+// Whoever deploys becomes the registry authority. Periods start at 1.
+constructor() {
+  authority = disclose(callerId());
+  period = 1;
+}
+
+// ---- registry administration (authority only) -------------------------------
+
+export circuit registerPrescriber(prescriber: Bytes<32>): [] {
+  assertAuthority();
+  prescribers.insert(disclose(prescriber), true);
+}
+
+// Revoked prescribers cannot write new prescriptions. Scripts they already
+// wrote stay valid, exactly like a real licence suspension.
+export circuit revokePrescriber(prescriber: Bytes<32>): [] {
+  assertAuthority();
+  prescribers.insert(disclose(prescriber), false);
+}
+
+// Set the per-period cap for a drug class. Must be non-zero before that class
+// can be used at all.
+export circuit setClassLimit(drugClass: Uint<16>, maxFills: Uint<64>): [] {
+  assertAuthority();
+  classLimit.insert(disclose(drugClass), disclose(maxFills));
+}
+
+// Roll the period forward. Every patient's quota resets, and every quota key
+// changes, so the new period cannot be linked to the last one.
+export circuit advancePeriod(): [] {
+  assertAuthority();
+  period = (period + 1) as Uint<64>;
+}
+
+// ---- writing a prescription (prescriber only) -------------------------------
+
+// Publishes a commitment binding patient + serial + class. Nothing about the
+// patient is revealed; `patient` is already a one-way hash of their key.
+export circuit issuePrescription(patient: Bytes<32>, serial: Bytes<32>, drugClass: Uint<16>): [] {
+  assert(isPrescriber(callerId()), "RxLimit: caller is not a registered prescriber");
+  assert(limitFor(drugClass) > 0, "RxLimit: drug class not configured");
+
+  const leaf = scriptLeaf(patient, serial, drugClass);
+  issued.insert(disclose(leaf));
+  issuedCount.increment(1);
+}
+
+// ---- dispensing (any pharmacy) ----------------------------------------------
+
+// The patient proves four things in a single proof, revealing none of them:
+//   1. this prescription really was issued by the registry
+//   2. it was issued to them specifically
+//   3. it has not been dispensed anywhere before
+//   4. they are within the period cap for this drug class
+//
+// The pharmacy running this learns only that it passed.
+export circuit dispense(drugClass: Uint<16>): [] {
+  const sk = localSecretKey();
+  const serial = scriptSerial();
+  const patient = patientId(sk);
+  const leaf = scriptLeaf(patient, serial, drugClass);
+
+  // 1 + 2. Membership in `issued` proves both at once: the leaf could only have
+  // been built from this patient's id, so a script issued to somebody else
+  // produces a different leaf and fails here.
+  //
+  // Asserted immediately and never stored. checkRoot publishes its result, so a
+  // stored-and-branched-on result would leak which callers failed. Asserting
+  // keeps the published value constant for every caller whose transaction lands.
+  assert(
+    issued.checkRoot(disclose(merkleTreePathRoot<10, Bytes<32>>(scriptPath(leaf)))),
+    "RxLimit: no such prescription"
+  );
+
+  // 3. Single use, enforced across pharmacies that share nothing but this chain.
+  const nf = scriptNullifier(sk, serial);
+  assert(!redeemed.member(disclose(nf)), "RxLimit: prescription already dispensed");
+
+  // 4. Period cap for this class.
+  const cap = limitFor(drugClass);
+  assert(cap > 0, "RxLimit: drug class not configured");
+  const key = quotaKey(sk, drugClass, period);
+  const used = fillsFor(key);
+  assert(used < cap, "RxLimit: period limit reached for this drug class");
+
+  // Record. From here the script is spent everywhere, and the quota is bumped.
+  redeemed.insert(disclose(nf), true);
+  fills.insert(disclose(key), disclose((used + 1) as Uint<64>));
+  dispensedCount.increment(1);
+}
