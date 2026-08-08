@@ -11,12 +11,18 @@ const TREE_DEPTH = 10;
 export type RxPrivateState = {
   secretKey: Uint8Array;
   serial: Uint8Array;
+  // Test-only. Set this and the witness returns the path for SOMEBODY ELSE'S
+  // leaf, which is exactly what a malicious prover would do: the witness runs
+  // on their machine, so nothing stops them editing it. Used by the
+  // path-binding regression test to prove `dispense` now rejects this.
+  forgePathForLeaf?: Uint8Array;
 };
 
 export const createPrivateState = (
   secretKey: Uint8Array,
   serial: Uint8Array = new Uint8Array(32),
-): RxPrivateState => ({ secretKey, serial });
+  forgePathForLeaf?: Uint8Array,
+): RxPrivateState => ({ secretKey, serial, forgePathForLeaf });
 
 type WitnessContext<L, PS> = { privateState: PS; ledger: L };
 
@@ -51,9 +57,10 @@ export const witnesses = {
     { privateState, ledger }: WitnessContext<Ledger, RxPrivateState>,
     leaf: Uint8Array,
   ): [RxPrivateState, PathValue] => {
+    const target = privateState.forgePathForLeaf ?? leaf;
     const found = (ledger.issued as unknown as {
       findPathForLeaf(l: Uint8Array): unknown;
-    }).findPathForLeaf(leaf);
-    return [privateState, (found as PathValue) ?? dummyPath(leaf)];
+    }).findPathForLeaf(target);
+    return [privateState, (found as PathValue) ?? dummyPath(target)];
   },
 };

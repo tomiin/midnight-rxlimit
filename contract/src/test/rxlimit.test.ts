@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { deploy, key, actorId, patientId } from '../simulator.js';
+import { deploy, key, actorId, patientId, scriptLeaf } from '../simulator.js';
 
 const SERIAL_A = key('script-aaa');
 const SERIAL_B = key('script-bbb');
@@ -139,5 +139,45 @@ describe('RxLimit — domain separation', () => {
     const sk = key('same-person');
     expect(Buffer.from(patientId(sk)).toString('hex'))
       .not.toBe(Buffer.from(actorId(sk)).toString('hex'));
+  });
+});
+
+// Regression test for the Merkle path-binding bug.
+//
+// The witness runs on the caller's machine, so `scriptPath` is under their
+// control. Before the fix, `dispense` passed the leaf it derived into the
+// witness as a hint and then used only the returned path — and
+// merkleTreePathRoot hashes the path's OWN leaf. So a caller could return a
+// path for somebody else's genuinely-issued prescription and redeem a script
+// that was never written for them, repeatedly, since the nullifier is derived
+// from their own key and a serial they choose.
+//
+// Demonstrated end to end at github.com/tomiin/merkle-leaf-binding-probe.
+describe('RxLimit — a path must belong to the caller\'s own prescription', () => {
+  const drugClass = 1n;
+
+  it('rejects a path lifted from a prescription issued to someone else', () => {
+    const { sim } = deploy({ drugClass });
+    const aliceSk = key('alice');
+    const mallorySk = key('mallory');
+
+    // Alice gets a real prescription.
+    sim.actor('alice', aliceSk, SERIAL_A);
+    sim.as('doctor').issuePrescription(patientId(aliceSk), SERIAL_A, drugClass);
+
+    // Mallory has none. Her witness returns the path to Alice's leaf.
+    const aliceLeaf = scriptLeaf(patientId(aliceSk), SERIAL_A, drugClass);
+    sim.actor('mallory', mallorySk, SERIAL_B, aliceLeaf);
+
+    expect(() => sim.as('mallory').dispense(drugClass))
+      .toThrow(/path does not match this prescription/);
+  });
+
+  it('still lets the rightful holder dispense', () => {
+    const { sim } = deploy({ drugClass });
+    const aliceSk = key('alice');
+    sim.actor('alice', aliceSk, SERIAL_A);
+    sim.as('doctor').issuePrescription(patientId(aliceSk), SERIAL_A, drugClass);
+    expect(() => sim.as('alice').dispense(drugClass)).not.toThrow();
   });
 });

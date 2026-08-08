@@ -1083,10 +1083,11 @@ export class Contract {
     const serial_0 = this._scriptSerial_0(context, partialProofData);
     const patient_0 = this._patientId_0(sk_0);
     const leaf_0 = this._scriptLeaf_0(patient_0, serial_0, drugClass_0);
+    const path_0 = this._scriptPath_0(context, partialProofData, leaf_0);
+    __compactRuntime.assert(this._equal_1(path_0.leaf, leaf_0),
+                            'RxLimit: path does not match this prescription');
     let tmp_0;
-    __compactRuntime.assert((tmp_0 = this._merkleTreePathRoot_0(this._scriptPath_0(context,
-                                                                                   partialProofData,
-                                                                                   leaf_0)),
+    __compactRuntime.assert((tmp_0 = this._merkleTreePathRoot_0(path_0),
                              _descriptor_3.fromValue(__compactRuntime.queryLedgerState(context,
                                                                                        partialProofData,
                                                                                        [
@@ -1166,7 +1167,7 @@ export class Contract {
                                        { ins: { cached: true, n: 1 } }]);
     const tmp_1 = ((t1) => {
                     if (t1 > 18446744073709551615n) {
-                      throw new __compactRuntime.CompactError('rxlimit.compact line 257 char 40: cast from Field or Uint value to smaller Uint value failed: ' + t1 + ' is greater than 18446744073709551615');
+                      throw new __compactRuntime.CompactError('rxlimit.compact line 268 char 40: cast from Field or Uint value to smaller Uint value failed: ' + t1 + ' is greater than 18446744073709551615');
                     }
                     return t1;
                   })(used_0 + 1n);
@@ -1210,6 +1211,10 @@ export class Contract {
     return x;
   }
   _equal_0(x0, y0) {
+    if (!x0.every((x, i) => y0[i] === x)) { return false; }
+    return true;
+  }
+  _equal_1(x0, y0) {
     if (!x0.every((x, i) => y0[i] === x)) { return false; }
     return true;
   }

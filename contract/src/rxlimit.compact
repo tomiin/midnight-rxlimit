@@ -229,15 +229,26 @@ export circuit dispense(drugClass: Uint<16>): [] {
   const patient = patientId(sk);
   const leaf = scriptLeaf(patient, serial, drugClass);
 
-  // 1 + 2. Membership in `issued` proves both at once: the leaf could only have
-  // been built from this patient's id, so a script issued to somebody else
-  // produces a different leaf and fails here.
+  // 1 + 2. Membership in `issued` proves both at once, but only because of the
+  // two asserts below together.
   //
-  // Asserted immediately and never stored. checkRoot publishes its result, so a
-  // stored-and-branched-on result would leak which callers failed. Asserting
-  // keeps the published value constant for every caller whose transaction lands.
+  // The first one is the one that is easy to miss. The witness runs on the
+  // caller's machine, so the path it returns is attacker-controlled, and
+  // merkleTreePathRoot hashes the path's OWN leaf rather than the `leaf` we
+  // derived above. Without binding them, a caller could hand back any
+  // genuinely-issued prescription's path and redeem a script that was never
+  // written for them. Verified by execution: see
+  // github.com/tomiin/merkle-leaf-binding-probe. The bind costs 8 rows and does
+  // not change k.
+  //
+  // The second is asserted immediately and never stored, because checkRoot
+  // publishes its result: a stored-and-branched-on result would leak which
+  // callers failed. Asserting keeps the published value constant for every
+  // caller whose transaction lands.
+  const path = scriptPath(leaf);
+  assert(path.leaf == leaf, "RxLimit: path does not match this prescription");
   assert(
-    issued.checkRoot(disclose(merkleTreePathRoot<10, Bytes<32>>(scriptPath(leaf)))),
+    issued.checkRoot(disclose(merkleTreePathRoot<10, Bytes<32>>(path))),
     "RxLimit: no such prescription"
   );
 

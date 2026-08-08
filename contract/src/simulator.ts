@@ -58,8 +58,8 @@ export class RxSimulator {
   }
 
   /** Register an actor under a name so `as(name)` can act as them. */
-  actor(name: string, secretKey: Uint8Array, serial?: Uint8Array): this {
-    this.states[name] = createPrivateState(secretKey, serial);
+  actor(name: string, secretKey: Uint8Array, serial?: Uint8Array, forgePathForLeaf?: Uint8Array): this {
+    this.states[name] = createPrivateState(secretKey, serial, forgePathForLeaf);
     return this;
   }
 
